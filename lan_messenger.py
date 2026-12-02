@@ -1146,6 +1146,8 @@ class App:
         if ip in self.approved:
             return
         st = self.next_style()
+        if ip in self.cfg.get("rejected", []):
+            self.cfg["rejected"].remove(ip)
         self.approved[ip] = {"name": name, "font": st["font"], "color": st["color"]}
         self.save_cfg()
         self.push_sync()
@@ -1162,18 +1164,21 @@ class App:
             return
         w = tk.Toplevel(self.root)
         w.title("Super Admin - IP Approval")
-        w.geometry("560x560")
+        w.geometry("560x640")
+        w.minsize(520, 560)
+        btns = tk.Frame(w)                       # buttons are packed first (at the bottom) so they are never cut off
+        btns.pack(side="bottom", fill="x", pady=(4, 10))
         tk.Label(w, text="New systems (waiting for approval):", font=("Segoe UI", 10, "bold")).pack(
             anchor="w", padx=8, pady=(8, 0))
-        pend = ttk.Treeview(w, columns=("ip", "name"), show="headings", height=7)
+        pend = ttk.Treeview(w, columns=("ip", "name"), show="headings", height=5)
         pend.heading("ip", text="IP")
         pend.heading("name", text="Name")
-        pend.pack(fill="x", padx=8)
+        pend.pack(fill="both", expand=True, padx=8)
         tk.Label(w, text="Approved systems:", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=8, pady=(12, 0))
-        appr = ttk.Treeview(w, columns=("ip", "name", "font"), show="headings", height=8)
+        appr = ttk.Treeview(w, columns=("ip", "name", "font"), show="headings", height=6)
         for c, t in (("ip", "IP"), ("name", "Name"), ("font", "Font")):
             appr.heading(c, text=t)
-        appr.pack(fill="x", padx=8)
+        appr.pack(fill="both", expand=True, padx=8)
         last = {"sig": None}
 
         def refresh():
@@ -1181,7 +1186,8 @@ class App:
             with self.net.lock:
                 peers = list(self.net.peers.values())
             for p in peers:
-                if p["ip"] not in self.approved and p["ip"] not in seen and p["ip"] not in self.net.my_ips:
+                if (p["ip"] not in self.approved and p["ip"] not in seen and p["ip"] not in self.net.my_ips
+                        and p["ip"] not in self.cfg.get("rejected", [])):
                     seen.add(p["ip"])
                     plist.append((p["ip"], p["name"]))
             alist = [(ip, i["name"], i["font"]) for ip, i in sorted(self.approved.items())]
@@ -1209,10 +1215,22 @@ class App:
                     self.remove_ip(ip)
                 refresh()
 
-        ttk.Button(w, text="✔ Approve selected", command=do_approve).pack(pady=4)
-        ttk.Button(w, text="✖ Remove approved IP", command=do_remove).pack(pady=2)
+        def do_reject():
+            sel = pend.selection()
+            if sel:
+                rej = self.cfg.setdefault("rejected", [])
+                for iid in sel:
+                    if iid not in rej:
+                        rej.append(iid)
+                self.save_cfg()
+                last["sig"] = None
+                refresh()
+
+        ttk.Button(btns, text="✔ Approve selected", command=do_approve).pack(side="left", padx=8, expand=True)
+        ttk.Button(btns, text="✖ Reject selected", command=do_reject).pack(side="left", padx=8, expand=True)
+        ttk.Button(btns, text="🗑 Remove approved IP", command=do_remove).pack(side="left", padx=8, expand=True)
         man = tk.Frame(w)
-        man.pack(pady=12)
+        man.pack(side="bottom", pady=6)
         tk.Label(man, text="IP:").grid(row=0, column=0)
         e_ip = tk.Entry(man, width=16)
         e_ip.grid(row=0, column=1, padx=4)
