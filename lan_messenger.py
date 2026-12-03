@@ -8,6 +8,7 @@ Make .ico: python lan_messenger.py --make-icon
 Run the PC that will be the Super Admin first, then the others.
 No PC joins the messenger without the admin's approval.
 """
+import colorsys
 import hashlib
 import hmac
 import io
@@ -43,6 +44,8 @@ PRIMARY = "#123c8c"               # main brand colour
 PRIMARY_DARK = "#0b2a66"
 ACCENT = "#19c37d"
 BG = "#eef1f7"
+BODY_PT = 12                      # chat text size (bigger = easier to read)
+HEAD_PT = 11                      # sender name / time size
 DOCK_INCHES = 2.5                 # window width (docked on the right side of the screen)
 CHECKBOX_NEEDS_PASSWORD = True    # If True, changing the auto-open checkbox also asks for the password
 DISCOVERY_PORT = 50500
@@ -409,14 +412,15 @@ class App:
         self.db = sqlite3.connect(DB_FILE)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS contacts(id TEXT PRIMARY KEY, name TEXT, ip TEXT);
-            CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, members TEXT);
+            CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, members TEXT, owner TEXT);
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat TEXT, sender TEXT, sname TEXT, ts REAL, kind TEXT, body TEXT, path TEXT);
         """)
-        try:
-            self.db.execute("ALTER TABLE contacts ADD COLUMN ip TEXT")
-        except sqlite3.OperationalError:
-            pass
+        for alter in ("ALTER TABLE contacts ADD COLUMN ip TEXT", "ALTER TABLE groups ADD COLUMN owner TEXT"):
+            try:
+                self.db.execute(alter)
+            except sqlite3.OperationalError:
+                pass
 
         self.q = queue.Queue()
         try:
@@ -438,6 +442,7 @@ class App:
         self.ppi = self.root.winfo_fpixels("1i")
         self.win_w = int(DOCK_INCHES * self.ppi)
 
+        self.dedupe_contacts()
         self.build_ui()
         self.root.deiconify()
         self.dock()
@@ -470,9 +475,9 @@ class App:
         else:
             r = self.db.execute("SELECT ip FROM contacts WHERE id=?", (sid,)).fetchone()
             info = self.approved.get(r[0]) if r and r[0] else None
-        if info and info.get("font"):
-            return info["font"], info.get("color", "#000000")
         h = int(hashlib.md5(sid.encode()).hexdigest(), 16)
+        if info and info.get("font"):
+            return info["font"], info.get("color") or COLORS[h % len(COLORS)]
         return self.font_pool[h % len(self.font_pool)], COLORS[h % len(COLORS)]
 
     def next_style(self):
@@ -480,7 +485,17 @@ class App:
         used.add((self.cfg.get("admin_style") or {}).get("font"))
         fam = next((f for f in self.font_pool if f not in used), None)
         n = len(self.approved) + 1
-        return {"font": fam or self.font_pool[n % len(self.font_pool)], "color": COLORS[n % len(COLORS)]}
+        used_c = {v.get("color") for v in self.approved.values()}
+        used_c.add((self.cfg.get("admin_style") or {}).get("color"))
+        col = next((c for c in COLORS if c not in used_c), None)
+        k = 0
+        while not col:                                   # more users than preset colours: make a new distinct one
+            k += 1
+            r, g, b = colorsys.hsv_to_rgb((k * 0.61803) % 1.0, 0.75, 0.55)
+            cand = "#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255))
+            if cand not in used_c:
+                col = cand
+        return {"font": fam or self.font_pool[n % len(self.font_pool)], "color": col}
 
     # ------------------------------------------------------- first install
     def first_run(self):
@@ -560,8 +575,66 @@ class App:
         return r[0] if r else pid[:6]
 
     def get_group(self, gid):
-        r = self.db.execute("SELECT name, members FROM groups WHERE id=?", (gid,)).fetchone()
-        return {"name": r[0], "members": json.loads(r[1])} if r else None
+        r = self.db.execute("SELECT name, members, owner FROM groups WHERE id=?", (gid,)).fetchone()
+        return {"name": r[0], "members": json.loads(r[1]), "owner": r[2]} if r else None
+
+    def put_group(self, gid, name, members, owner):
+        self.db.execute("INSERT OR REPLACE INTO groups(id,name,members,owner) VALUES(?,?,?,?)",
+                        (gid, name, json.dumps(members), owner))
+        self.db.commit()
+
+    def drop_group(self, gid):
+        """Delete a group (and its messages) from this PC and remember it, so old messages cannot bring it back."""
+        self.db.execute("DELETE FROM groups WHERE id=?", (gid,))
+        self.db.execute("DELETE FROM messages WHERE chat=?", (gid,))
+        self.db.commit()
+        gone = self.cfg.setdefault("gone_groups", [])
+        if gid not in gone:
+            gone.append(gid)
+        self.save_cfg()
+        self.unread.pop(gid, None)
+        if self.current == gid:
+            self.back_to_list()
+        self.refresh_tree()
+
+    # --- contacts: one entry per PC (a reinstalled PC gets a new id; the old entry is merged, not duplicated)
+    def merge_contact(self, old, new):
+        if old == new:
+            return
+        d = self.db
+        d.execute("UPDATE messages SET chat=? WHERE chat=?", (new, old))
+        d.execute("UPDATE messages SET sender=? WHERE sender=?", (new, old))
+        d.execute("UPDATE groups SET owner=? WHERE owner=?", (new, old))
+        for gid, mem in d.execute("SELECT id, members FROM groups").fetchall():
+            m = json.loads(mem)
+            if old in m:
+                m = list(dict.fromkeys(new if x == old else x for x in m))
+                d.execute("UPDATE groups SET members=? WHERE id=?", (json.dumps(m), gid))
+        d.execute("DELETE FROM contacts WHERE id=?", (old,))
+        if old in self.unread:
+            self.unread[new] = self.unread.get(new, 0) + self.unread.pop(old)
+        if self.current == old:
+            self.current = new
+
+    def upsert_contact(self, pid, name, ip):
+        if ip:
+            with self.net.lock:
+                online = set(self.net.peers)
+            for (old,) in self.db.execute("SELECT id FROM contacts WHERE ip=? AND id!=?", (ip, pid)).fetchall():
+                if old not in online:
+                    self.merge_contact(old, pid)
+        self.db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?,?)", (pid, name, ip))
+
+    def dedupe_contacts(self):
+        rows = self.db.execute("SELECT id,name,ip FROM contacts WHERE ip IS NOT NULL AND ip!='' ORDER BY rowid").fetchall()
+        keep = {}
+        for cid, name, ip in rows:                       # newest entry per (ip, name) wins
+            keep[(ip, (name or "").strip().lower())] = cid
+        for cid, name, ip in rows:
+            k = keep[(ip, (name or "").strip().lower())]
+            if k != cid:
+                self.merge_contact(cid, k)
+        self.db.commit()
 
     def add_row(self, chat, sender, sname, ts, kind, body, path=""):
         self.db.execute("INSERT INTO messages(chat,sender,sname,ts,kind,body,path) VALUES(?,?,?,?,?,?,?)",
@@ -588,7 +661,7 @@ class App:
             st.theme_use("clam")
         except tk.TclError:
             pass
-        st.configure("Treeview", rowheight=32, font=("Segoe UI", 10), background="white",
+        st.configure("Treeview", rowheight=34, font=("Segoe UI", 11), background="white",
                      fieldbackground="white", borderwidth=0)
         st.map("Treeview", background=[("selected", PRIMARY)], foreground=[("selected", "white")])
         st.configure("TButton", font=("Segoe UI", 9), padding=4)
@@ -651,11 +724,14 @@ class App:
         tk.Button(top, text="←", width=3, command=self.back_to_list, bg=PRIMARY, fg="white", bd=0,
                   activebackground=PRIMARY_DARK, activeforeground="white", cursor="hand2",
                   font=("Segoe UI", 11, "bold")).pack(side="left", padx=2, pady=6)
+        self.grp_btn = tk.Button(top, text="👥 Members", command=lambda: self.group_dialog(self.current), bg=PRIMARY,
+                                 fg="white", bd=0, activebackground=PRIMARY_DARK, activeforeground="white",
+                                 cursor="hand2", font=("Segoe UI", 9, "bold"))
         self.title_lbl = tk.Label(top, text="", anchor="w", font=("Segoe UI", 11, "bold"), fg="white",
-                                  bg=PRIMARY, wraplength=wrap - 40)
+                                  bg=PRIMARY, wraplength=wrap - 110)
         self.title_lbl.pack(side="left", fill="x", expand=True)
         ttk.Button(self.chat_view, text="Send  ➤", style="Accent.TButton", command=self.send_text).pack(side="bottom", fill="x", padx=4, pady=3)
-        self.input = tk.Text(self.chat_view, height=3, font=("Segoe UI", 10), wrap="word")
+        self.input = tk.Text(self.chat_view, height=3, font=("Segoe UI", BODY_PT), wrap="word")
         self.input.pack(side="bottom", fill="x", padx=4)
         self.input.bind("<Return>", self.on_enter)
         self.input.bind("<Control-v>", self.on_paste)
@@ -669,7 +745,7 @@ class App:
         tk.Button(bar, text="📁", width=2, command=lambda: open_path(RECV_DIR)).pack(side="left", padx=1)
         mid = tk.Frame(self.chat_view)
         mid.pack(fill="both", expand=True)
-        self.text = tk.Text(mid, state="disabled", wrap="word", font=("Segoe UI", 10),
+        self.text = tk.Text(mid, state="disabled", wrap="word", font=("Segoe UI", BODY_PT),
                             padx=6, pady=4, bd=0, bg="#ffffff", width=1)
         sb = ttk.Scrollbar(mid, command=self.text.yview)
         self.text.config(yscrollcommand=sb.set)
@@ -774,6 +850,9 @@ class App:
         self.unread[cid] = 0
         g = self.get_group(cid)
         self.title_lbl.config(text=("👥 " + g["name"]) if g else self.name_of(cid))
+        self.grp_btn.pack_forget()
+        if g:
+            self.grp_btn.pack(side="right", padx=4, before=self.title_lbl)
         self.show_view("chat")
         self.text.config(state="normal")
         self.text.delete("1.0", "end")
@@ -789,8 +868,8 @@ class App:
     # ------------------------------------------------------------- render
     def ensure_tags(self, sid):
         fam, col = self.style_of(sid)
-        self.text.tag_config("b_" + sid, font=(fam, 10))
-        self.text.tag_config("h_" + sid, font=(fam, 9, "bold"), foreground=col)
+        self.text.tag_config("b_" + sid, font=(fam, BODY_PT), foreground=col)
+        self.text.tag_config("h_" + sid, font=(fam, HEAD_PT, "bold"), foreground=col)
         return "b_" + sid, "h_" + sid, fam
 
     @staticmethod
@@ -845,11 +924,11 @@ class App:
         for i, row in enumerate(rows[:4]):
             for j, cell in enumerate(row[:3]):
                 tk.Label(fr, text=cell[:14], anchor="w", bg="#ffffff" if i else "#e8f0fe",
-                         font=(fam, 9, "bold" if i == 0 else "normal"), padx=4).grid(
+                         font=(fam, BODY_PT - 2, "bold" if i == 0 else "normal"), padx=4).grid(
                     row=i, column=j, sticky="nsew", padx=1, pady=1)
         more = len(rows) > 4 or max(len(r) for r in rows) > 3
         if more:
-            tk.Label(outer, text=f"({len(rows)} rows)", font=(fam, 8)).pack(anchor="w")
+            tk.Label(outer, text=f"({len(rows)} rows)", font=(fam, BODY_PT - 3)).pack(anchor="w")
         b = tk.Frame(outer)
         b.pack(anchor="w", pady=2)
         ttk.Button(b, text="Full table", width=10, command=lambda: self.open_table(tsv)).pack(side="left")
@@ -887,7 +966,7 @@ class App:
         g = self.get_group(chat)
         if g:
             return ([m for m in g["members"] if m != self.me_id],
-                    {"id": chat, "name": g["name"], "members": g["members"]})
+                    {"id": chat, "name": g["name"], "members": g["members"], "owner": g.get("owner")})
         return [chat], None
 
     def send_item(self, kind, body="", data=b"", filename="", path=""):
@@ -1113,11 +1192,138 @@ class App:
                 return
             gid = uuid.uuid4().hex
             members = [contacts[i][0] for i in idx] + [self.me_id]
-            self.db.execute("INSERT INTO groups VALUES(?,?,?)", (gid, name.get().strip(), json.dumps(members)))
-            self.db.commit()
+            self.put_group(gid, name.get().strip(), members, self.me_id)
             w.destroy()
             self.open_chat(gid)
         ttk.Button(w, text="Create", command=ok).pack(pady=8)
+
+    # ------------------------------------------------------ group management
+    def can_edit_group(self, g):
+        return self.role == "admin" or not g.get("owner") or g["owner"] == self.me_id
+
+    def send_group_ctl(self, kind, group, targets):
+        hdr = {"type": kind, "from": self.me_id, "name": self.me_name, "ts": time.time(),
+               "text": "", "filename": "", "group": group}
+        tg = [t for t in dict.fromkeys(targets) if t != self.me_id]
+
+        def work():
+            failed = [pid for pid in tg if not self.net.send(pid, hdr)]
+            if failed:
+                self.q.put(("fail", failed))
+        threading.Thread(target=work, daemon=True).start()
+
+    def group_candidates(self, g):
+        """Everyone who can be in a group: approved contacts (one per PC) plus current members."""
+        out = {}
+        for pid, n, ip in self.db.execute("SELECT id,name,ip FROM contacts ORDER BY name"):
+            if pid != self.me_id and ip and self.net.allowed(ip):
+                out[pid] = n
+        for m in g["members"]:
+            if m != self.me_id:
+                out.setdefault(m, self.name_of(m))
+        return sorted(out.items(), key=lambda x: x[1].lower())
+
+    def group_dialog(self, gid):
+        g = self.get_group(gid)
+        if not g:
+            return
+        edit = self.can_edit_group(g)
+        w = tk.Toplevel(self.root)
+        w.title("Group members")
+        w.geometry("320x460")
+        w.transient(self.root)
+        tk.Label(w, text="Group name:").pack(pady=(10, 0))
+        name = tk.Entry(w, state="normal")
+        name.insert(0, g["name"])
+        name.pack(fill="x", padx=10)
+        cands = self.group_candidates(g)
+        owner_name = "you" if g.get("owner") == self.me_id else (self.name_of(g["owner"]) if g.get("owner") else "-")
+        tk.Label(w, text=("Members (tick = in group):" if edit else f"Members  (only {owner_name} / Super Admin can change)"),
+                 wraplength=290).pack(pady=(10, 0))
+        lb = tk.Listbox(w, selectmode="multiple", exportselection=False)
+        lb.pack(fill="both", expand=True, padx=10, pady=4)
+        for i, (pid, n) in enumerate(cands):
+            lb.insert("end", n)
+            if pid in g["members"]:
+                lb.selection_set(i)
+        if not edit:
+            name.config(state="disabled")
+            lb.config(state="disabled")
+
+        def save():
+            nm = name.get().strip()
+            sel = [cands[i][0] for i in lb.curselection()]
+            if not nm or not sel:
+                messagebox.showinfo("Group", "Enter a name and keep at least one member.", parent=w)
+                return
+            members = sel + [self.me_id]
+            owner = g.get("owner") or self.me_id
+            self.put_group(gid, nm, members, owner)
+            self.send_group_ctl("group_update", {"id": gid, "name": nm, "members": members, "owner": owner},
+                                list(g["members"]) + members)
+            self.title_lbl.config(text="👥 " + nm)
+            self.refresh_tree()
+            w.destroy()
+
+        def leave():
+            if not messagebox.askyesno("Leave group", f"Leave '{g['name']}'?", parent=w):
+                return
+            rest = [m for m in g["members"] if m != self.me_id]
+            owner = g.get("owner")
+            if owner == self.me_id or owner not in rest:
+                owner = rest[0] if rest else None
+            if rest:
+                self.send_group_ctl("group_update", {"id": gid, "name": g["name"], "members": rest, "owner": owner}, g["members"])
+            w.destroy()
+            self.drop_group(gid)
+
+        def delete_all():
+            if not messagebox.askyesno("Delete group", f"Delete '{g['name']}' for everyone?\nIts chat history is removed.", parent=w):
+                return
+            self.send_group_ctl("group_delete", {"id": gid, "name": g["name"], "members": g["members"],
+                                                 "owner": g.get("owner")}, g["members"])
+            w.destroy()
+            self.drop_group(gid)
+        row = tk.Frame(w)
+        row.pack(pady=8)
+        if edit:
+            ttk.Button(row, text="Save", command=save).pack(side="left", padx=4)
+            ttk.Button(row, text="🗑 Delete group", command=delete_all).pack(side="left", padx=4)
+        ttk.Button(row, text="Leave group", command=leave).pack(side="left", padx=4)
+
+    def on_group_update(self, h, sid):
+        g = h.get("group") or {}
+        gid = g.get("id")
+        if not gid:
+            return
+        local = self.get_group(gid)
+        members = g.get("members", [])
+        if local is None:                                # I was added to a group
+            if self.me_id in members:
+                gone = self.cfg.get("gone_groups", [])
+                if gid in gone:
+                    gone.remove(gid)
+                    self.save_cfg()
+                self.put_group(gid, g.get("name", "Group"), members, g.get("owner"))
+                self.refresh_tree()
+            return
+        if sid not in local["members"] and sid != self.cfg.get("admin_id"):
+            return
+        if self.me_id not in members:                    # I was removed
+            self.drop_group(gid)
+            return
+        self.put_group(gid, g.get("name") or local["name"], members, g.get("owner") or local.get("owner"))
+        if self.current == gid:
+            self.title_lbl.config(text="👥 " + (g.get("name") or local["name"]))
+        self.refresh_tree()
+
+    def on_group_delete(self, h, sid):
+        g = h.get("group") or {}
+        local = self.get_group(g.get("id", ""))
+        if not local:
+            return
+        if sid == local.get("owner") or sid == self.cfg.get("admin_id") or sid in local["members"]:
+            self.drop_group(g["id"])
 
     # ------------------------------------------------------ admin features
     def push_sync(self):
@@ -1410,8 +1616,9 @@ class App:
 
     def sync_peers(self):
         with self.net.lock:
-            for pid, p in self.net.peers.items():
-                self.db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?,?)", (pid, p["name"], p["ip"]))
+            peers = list(self.net.peers.items())
+        for pid, p in peers:
+            self.upsert_contact(pid, p["name"], p["ip"])
         self.db.commit()
         if self.role == "admin":
             self.push_sync()
@@ -1445,7 +1652,14 @@ class App:
 
     def handle_msg(self, h, payload, ip):
         t, sid, sname = h["type"], h["from"], h["name"]
-        self.db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?,?)", (sid, sname, ip))
+        self.upsert_contact(sid, sname, ip)
+        self.db.commit()
+        if t == "group_update":
+            self.on_group_update(h, sid)
+            return
+        if t == "group_delete":
+            self.on_group_delete(h, sid)
+            return
         if t == "screen_start":
             self.open_viewer(sid, sname)
             return
@@ -1454,12 +1668,16 @@ class App:
             return
         g = h.get("group")
         if g:
-            self.db.execute("INSERT OR REPLACE INTO groups VALUES(?,?,?)",
-                            (g["id"], g["name"], json.dumps(g["members"])))
+            local = self.get_group(g["id"])
+            if local is None:                            # first message of a new group
+                if self.me_id not in g["members"] or g["id"] in self.cfg.get("gone_groups", []):
+                    return
+                self.put_group(g["id"], g["name"], g["members"], g.get("owner"))
+            elif sid not in local["members"]:            # sender was removed from this group
+                return
             chat = g["id"]
         else:
             chat = sid
-        self.db.commit()
         path, body = "", h.get("text", "")
         if t in ("image", "file"):
             body = os.path.basename(h.get("filename") or "file")
