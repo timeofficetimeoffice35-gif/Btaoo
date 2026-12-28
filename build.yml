@@ -1,0 +1,21 @@
+name: Build EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pillow pyinstaller
+      - run: python loader.py --make-icon
+      - run: pyinstaller --onefile --noconsole --name BTAOo --icon btaoo.ico loader.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: BTAOo-exe
+          path: dist/BTAOo.exe
