@@ -1,0 +1,7 @@
+*.exe
+build/
+dist/
+__pycache__/
+*.spec
+site/
+btaoo.ico
