@@ -50,7 +50,7 @@ DOCK_INCHES = 2.5                 # window width (docked on the right side of th
 CHECKBOX_NEEDS_PASSWORD = True    # If True, changing the auto-open checkbox also asks for the password
 DISCOVERY_PORT = 50500
 ADMIN_PORT = 50501
-PEER_TIMEOUT = 9
+PEER_TIMEOUT = 15   # was 9s; too tight for Wi-Fi, caused peers to look "offline" after one lost beacon
 MAX_FILE = 500 * 1024 * 1024
 
 APP_DIR = os.path.join(os.path.expanduser("~"), ".lan_messenger")
@@ -293,6 +293,7 @@ class Net:
     def beacon_loop(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        tick = 0
         while True:
             msg = json.dumps({"app": "lanmsg", "id": self.me_id, "name": self.me_name,
                               "port": self.port, "role": self.role}).encode()
@@ -301,6 +302,14 @@ class Net:
                     s.sendto(msg, (a, DISCOVERY_PORT))
                 except OSError:
                     pass
+            tick += 1
+            if tick % 10 == 0:
+                # Re-detect our own IP every ~30s: if this PC itself changed network
+                # (Wi-Fi reconnect, new DHCP lease, docked/undocked), the stale address
+                # used to make this machine fail its own "is this ip mine/admin" checks.
+                fresh = self.detect_ips()
+                if fresh and fresh != self.my_ips:
+                    self.my_ips = fresh
             now, changed = time.time(), False
             with self.lock:
                 for pid in list(self.peers):
@@ -329,6 +338,14 @@ class Net:
             with self.lock:
                 old = self.peers.get(d["id"])
                 new = old is None or old["name"] != d["name"] or old["ip"] != addr[0]
+                if old and old["ip"] != addr[0] and old["ip"] in self.approved:
+                    # This device's IP changed (new DHCP lease, Wi-Fi roam, sleep/wake, etc.).
+                    # The old build kept the approval under the old IP, so a previously
+                    # approved contact would silently stop being able to deliver messages
+                    # the moment their address changed. Carry the approval over to the
+                    # new address so delivery keeps working without re-approving them.
+                    self.approved[addr[0]] = self.approved.pop(old["ip"])
+                    self.q.put(("ip_migrated", old["ip"], addr[0]))
                 self.peers[d["id"]] = {"name": d["name"], "ip": addr[0], "port": d["port"],
                                        "role": d.get("role", "user"), "last": time.time()}
             if new:
@@ -360,8 +377,18 @@ class Net:
                     return
                 if self.allowed(ip):
                     self.q.put(("msg", h, payload, ip))
+                    try:
+                        send_frame(conn, {"ok": True})
+                    except OSError:
+                        pass
+                else:
+                    log(f"dropped incoming {t!r} from {ip} (not approved)")
+                    try:
+                        send_frame(conn, {"ok": False, "reason": "not_approved"})
+                    except OSError:
+                        pass
         except Exception:
-            pass
+            log(traceback.format_exc())
 
     def install_challenge(self, conn):
         info = self.pw_cb()
@@ -381,12 +408,30 @@ class Net:
             p = self.peers.get(pid)
         if not p or (not force and not self.allowed(p["ip"])):
             return False
-        try:
-            with socket.create_connection((p["ip"], p["port"]), timeout=5) as s:
-                send_frame(s, header, payload)
-            return True
-        except OSError:
-            return False
+        # "sync" has its own one-way protocol (no ack expected on handle()'s side);
+        # every other message type now gets a real ok/not-ok reply, so we can tell
+        # a message that was *silently dropped on arrival* (e.g. we were no longer
+        # approved there) apart from one that genuinely never got through.
+        wait_ack = header.get("type") != "sync"
+        # Retry a couple of times before giving up: a single refused/timed-out
+        # connection attempt (peer briefly busy, ARP/Wi-Fi hiccup) used to drop
+        # the message for good.
+        for attempt in range(3):
+            try:
+                with socket.create_connection((p["ip"], p["port"]), timeout=5) as s:
+                    send_frame(s, header, payload)
+                    if wait_ack:
+                        s.settimeout(5)
+                        resp, _ = recv_frame(s)
+                        if resp.get("ok") is False:
+                            # Delivered, but the receiver explicitly refused it - retrying
+                            # the same connection again will not change that.
+                            return False
+                return True
+            except OSError:
+                if attempt < 2:
+                    time.sleep(0.5)
+        return False
 
 
 # --------------------------------------------------------------------- app
@@ -415,6 +460,8 @@ class App:
             CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, members TEXT, owner TEXT);
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat TEXT, sender TEXT, sname TEXT, ts REAL, kind TEXT, body TEXT, path TEXT);
+            CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pid TEXT, header TEXT, payload BLOB, ts REAL, attempts INTEGER DEFAULT 0);
         """)
         for alter in ("ALTER TABLE contacts ADD COLUMN ip TEXT", "ALTER TABLE groups ADD COLUMN owner TEXT"):
             try:
@@ -450,6 +497,7 @@ class App:
         self.refresh_tree()
         self.root.after(100, self.poll)
         self.root.after(5000, self.admin_tick)
+        self.root.after(4000, self.retry_loop)
 
     # ---------------------------------------------------- config / fonts
     def save_cfg(self):
@@ -984,10 +1032,47 @@ class App:
         self.add_row(chat, self.me_id, self.me_name, ts, kind, shown, path)
 
         def work():
-            failed = [pid for pid in tg if not self.net.send(pid, hdr, data)]
+            failed = []
+            for pid in tg:
+                if not self.net.send(pid, hdr, data):
+                    failed.append(pid)
+                    self.queue_outbox(pid, hdr, data)
             if failed:
                 self.q.put(("fail", failed))
         threading.Thread(target=work, daemon=True).start()
+
+    def queue_outbox(self, pid, header, payload=b""):
+        """Message couldn't be delivered right now: keep it and keep retrying
+        (even across restarts) until the recipient is reachable again."""
+        try:
+            self.db.execute("INSERT INTO outbox(pid, header, payload, ts) VALUES(?,?,?,?)",
+                             (pid, json.dumps(header), payload, time.time()))
+            self.db.commit()
+        except Exception:
+            log(traceback.format_exc())
+
+    def retry_outbox(self):
+        try:
+            with self.net.lock:
+                online = set(self.net.peers.keys())
+            if online:
+                rows = self.db.execute(
+                    "SELECT id, pid, header, payload, attempts FROM outbox ORDER BY id").fetchall()
+                for rid, pid, header_json, payload, attempts in rows:
+                    if pid not in online:
+                        continue
+                    header = json.loads(header_json)
+                    if self.net.send(pid, header, payload or b""):
+                        self.db.execute("DELETE FROM outbox WHERE id=?", (rid,))
+                    else:
+                        self.db.execute("UPDATE outbox SET attempts=? WHERE id=?", (attempts + 1, rid))
+                self.db.commit()
+        except Exception:
+            log(traceback.format_exc())
+
+    def retry_loop(self):
+        self.retry_outbox()
+        self.root.after(4000, self.retry_loop)
 
     def on_enter(self, e):
         if e.state & 0x1:
@@ -1603,6 +1688,14 @@ class App:
                         self.sync_peers()
                     elif kind == "sync":
                         self.handle_sync(ev[1])
+                    elif kind == "ip_migrated":
+                        # A previously-approved contact's IP changed; Net already
+                        # carried the approval over in memory, so just persist it
+                        # and (if we're admin) push the corrected list out to everyone.
+                        self.save_cfg()
+                        self.refresh_tree()
+                        if self.role == "admin":
+                            self.push_sync()
                     elif kind == "fail":
                         names = ", ".join(self.name_of(p) for p in ev[1])
                         messagebox.showwarning("Not delivered", f"These users are offline: {names}")
